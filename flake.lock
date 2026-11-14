@@ -498,6 +498,22 @@
         "type": "github"
       }
     },
+    "nixpkgs_9": {
+      "locked": {
+        "lastModified": 1786348146,
+        "narHash": "sha256-we5zDEFfn8TgzeWKjKDMIjeQZ59omEPl23NIF+13/ys=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "d482ef84049d9b7276b83a06e4e4d76983830097",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "on-linux": {
       "flake": false,
       "locked": {
@@ -565,7 +581,8 @@
         "nixpkgs-master": "nixpkgs-master",
         "nixpkgs-stable": "nixpkgs-stable",
         "nixpkgs-unstable": "nixpkgs-unstable",
-        "opendeck-nix": "opendeck-nix"
+        "opendeck-nix": "opendeck-nix",
+        "unifi-desktop-nix": "unifi-desktop-nix"
       }
     },
     "systems": {
@@ -598,6 +615,24 @@
       "original": {
         "owner": "numtide",
         "repo": "treefmt-nix",
+        "type": "github"
+      }
+    },
+    "unifi-desktop-nix": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_9"
+      },
+      "locked": {
+        "lastModified": 1788470275,
+        "narHash": "sha256-ze2SLqWNqB1e1haiuBpKerBXi3AQK0NFd/M15+qXgtw=",
+        "owner": "KristijanZic",
+        "repo": "unifi-desktop-nix",
+        "rev": "67609e843f70829481d34cdde26c29bf6a5ed77c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "KristijanZic",
+        "repo": "unifi-desktop-nix",
         "type": "github"
       }
     },

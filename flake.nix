@@ -26,6 +26,7 @@
     # Do not set inputs.nixpkgs.follows here - upstream warns it causes hash
     # mismatches in the package's fixed-output derivations.
     opendeck-nix.url = "github:Kitt3120/opendeck-nix";
+    unifi-desktop-nix.url = "github:KristijanZic/unifi-desktop-nix";
   };
 
   outputs = { self, nixpkgs, nixpkgs-master, nixpkgs-unstable, home-manager, ... }@inputs: {
@@ -39,6 +40,7 @@
         specialArgs = { inherit inputs; };
         modules = [
           { nixpkgs.hostPlatform = "x86_64-linux"; }
+          inputs.unifi-desktop-nix.nixosModules.wifiman-desktop
           ./hosts/mystra/configuration.nix
         ];
       };
@@ -46,6 +48,7 @@
         specialArgs = { inherit inputs; };
         modules = [
           { nixpkgs.hostPlatform = "x86_64-linux"; }
+          inputs.unifi-desktop-nix.nixosModules.wifiman-desktop
           ./hosts/sune/configuration.nix
         ];
       };

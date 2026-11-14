@@ -8,6 +8,8 @@
 
   networking.hostName = "mystra";
 
+  services.wifiman-desktop.enable = true;
+
   environment.systemPackages = [
     (pkgs.callPackage ../../pkgs/serenade-converter.nix { })
     (pkgs.callPackage ../../pkgs/sir-launchalot.nix { })

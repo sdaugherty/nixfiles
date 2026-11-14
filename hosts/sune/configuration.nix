@@ -8,6 +8,8 @@
 
   networking.hostName = "sune";
 
+  services.wifiman-desktop.enable = true;
+
   myConfig.modules = {
     common_cli.enable = true;
     common_desktop.enable = true;
