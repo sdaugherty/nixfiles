@@ -131,6 +131,7 @@
       kdePackages.kio-extras
       kdePackages.kdesdk-kio
       kdePackages.kio-zeroconf
+      kdePackages.krdc
       (kdePackages.callPackage "${inputs.nixpkgs-unstable}/pkgs/kde/misc/kio-s3" { })
       kdePackages.dolphin-plugins
       kdePackages.filelight
