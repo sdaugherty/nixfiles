@@ -160,6 +160,7 @@
       super-productivity
       adoptopenjdk-icedtea-web
       orca-slicer
+      deskflow
       bubblewrap
       inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.calibre
       # affinity-v3
