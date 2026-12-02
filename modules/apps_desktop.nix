@@ -109,6 +109,19 @@
       in
       with pkgs; [
       google-chrome
+      # Edge, neutered so it can never become a default handler:
+      # - --no-default-browser-check: never prompts to make itself default
+      # - strip MimeType= from its .desktop files so xdg/KDE never consider it
+      #   a candidate for any MIME type or URL scheme
+      # - drop its GNOME default-apps registration
+      ((microsoft-edge.override {
+        commandLineArgs = "--no-default-browser-check";
+      }).overrideAttrs (old: {
+        postInstall = (old.postInstall or "") + ''
+          sed -i '/^MimeType=/d' $out/share/applications/*.desktop
+          rm -rf $out/share/gnome-control-center/default-apps
+        '';
+      }))
       krita
       inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.libreoffice-qt
       kdePackages.calligra # Words, Sheets, Stage, Karbon
