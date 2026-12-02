@@ -130,6 +130,10 @@
         "deezer-enhanced-1.5.1"
       ];
 
+      # gtk2 is marked broken in 26.11; it's only pulled in transitively by
+      # zulu8 (Java 8, for legacy Minecraft/Prism Launcher support).
+      nixpkgs.config.problems.handlers."gtk+".broken = "warn";
+
       # List packages installed in system profile.
       environment.systemPackages = with pkgs; [
         git
