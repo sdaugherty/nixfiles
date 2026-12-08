@@ -23,7 +23,6 @@
       nix-direnv
       starship
       upsun
-      gemini-cli
       (import inputs.nixpkgs-master {
         system = pkgs.stdenv.hostPlatform.system;
         config.allowUnfree = true;

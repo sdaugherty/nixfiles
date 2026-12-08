@@ -30,9 +30,8 @@
 
   config = lib.mkMerge [
     (lib.mkIf config.myConfig.modules.common_cli.enable {
-      # nix-index configuration
+      # nix-index configuration (package defaults to nix-index-with-db via nix-index-database)
       programs.nix-index.enable = true;
-      programs.nix-index.package = inputs.nix-index.packages.${pkgs.stdenv.hostPlatform.system}.default;
       programs.nix-index-database.comma.enable = true;
 
       # Bootloader.
