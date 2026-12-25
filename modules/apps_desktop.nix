@@ -14,6 +14,10 @@
 
     programs.firefox.enable = true;
     programs.kdeconnect.enable = true;
+    programs.partition-manager.enable = true;
+
+    # Needed for qdiskinfo to elevate smartctl via pkexec (opt-in on NixOS 26.11+).
+    security.polkit.enablePkexecWrapper = true;
     programs.steam = {
       enable = true;
       protontricks.enable = true;
@@ -148,6 +152,7 @@
       (kdePackages.callPackage "${inputs.nixpkgs-unstable}/pkgs/kde/misc/kio-s3" { })
       kdePackages.dolphin-plugins
       kdePackages.filelight
+      qdiskinfo
       kdePackages.kaccounts-providers
       kdePackages.kaccounts-integration
       kaidan

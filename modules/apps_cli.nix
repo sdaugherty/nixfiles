@@ -22,6 +22,7 @@
       ntfs3g
       ack
       lm_sensors
+      smartmontools
       rdap
       unzip
       tree

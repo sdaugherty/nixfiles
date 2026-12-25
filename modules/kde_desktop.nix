@@ -17,6 +17,10 @@
     services.displayManager.sddm.enable = true;
     services.desktopManager.plasma6.enable = true;
 
+    environment.systemPackages = with pkgs; [
+      kdePackages.plasma-disks
+    ];
+
     # Configure keymap in X11
     services.xserver.xkb = {
       layout = "us";
