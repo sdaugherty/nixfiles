@@ -69,8 +69,15 @@
   };
   services.resolved.enable = true;
 
-  # Enable the firewall on this public-facing server (OpenSSH opens TCP 22 automatically).
-  networking.firewall.enable = lib.mkForce true;
+  # Enable the firewall on this public-facing server (OpenSSH opens TCP 22 automatically),
+  # and allow all inbound traffic from our trusted static IPv4 and IPv6 /48.
+  networking.firewall = {
+    enable = lib.mkForce true;
+    extraCommands = ''
+      iptables -w -A nixos-fw -s 50.236.192.46/32 -j nixos-fw-accept
+      ip6tables -w -A nixos-fw -s 2001:559:873a::/48 -j nixos-fw-accept
+    '';
+  };
 
   # Key-only SSH access for both root and stephanie.
   services.openssh.settings = {
