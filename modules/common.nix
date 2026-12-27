@@ -106,6 +106,14 @@ in
       # nix-command and enable - flakes would go here too
       nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
+      # Automatic Nix garbage collection
+      nix.gc = {
+        automatic = lib.mkDefault true;
+        dates = lib.mkDefault "weekly";
+        persistent = lib.mkDefault true;
+        options = lib.mkDefault "--delete-older-than 30d";
+      };
+
       # Allow unfree packages
       nixpkgs.config.allowUnfree = true;
 
