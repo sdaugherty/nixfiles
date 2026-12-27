@@ -3,55 +3,738 @@
 # Exit on error, undefined variables, and pipe failures
 set -euo pipefail
 
-# Get the hostname
-HOST=$(hostname)
-FLAKE_URI=".#$HOST"
+# Always run relative to the repository root containing this script
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
-echo "--- Detecting hostname: $HOST ---"
+LOCAL_HOST="${NIX_APPLY_LOCAL_HOST:-$(hostname -s 2>/dev/null || hostname)}"
+SSH_USER="root"
+BUILD_MODE="auto" # auto | local | remote | custom
+BUILD_HOST_OVERRIDE=""
+USE_SUBSTITUTES="true"
+USE_REMOTE_SUDO="false"
+ASK_SUDO_PASSWORD="false"
+SKIP_TEST="false"
+BUILD_ONLY="false"
+ALL_HOSTS="false"
+ALL_BUILD="false"
+LIST_HOSTS="false"
+NO_COMMIT="false"
+NO_PUSH="false"
+DRY_RUN="false"
 
-# Check if the host exists in flake.nix
-if ! grep -q "$HOST" flake.nix; then
-    echo "Error: Host '$HOST' not found in flake.nix"
-    exit 1
-fi
+declare -a RAW_BUILD_HOSTS=()
+declare -a RAW_APPLY_HOSTS=()
+declare -a RAW_POSITIONAL_HOSTS=()
+declare -a AVAILABLE_HOSTS=()
+declare -A HOST_SYSTEMS=()
+declare -A DEFAULT_SSH_HOSTS=(
+    [lathander]="lathander.craftersbloc.org"
+    [istishia]="istishia.craftersbloc.org"
+)
+declare -A SSH_HOST_OVERRIDES=()
+declare -A GEN_SUMMARY=()
+declare -A GEN_DETAILS=()
 
-# Run the test
-echo "--- Testing configuration with 'nixos-rebuild test' ---"
-# We don't use 'set -e' here to allow custom error handling if needed, 
-# but 'set -e' is already set at the top.
-# If this fails, bash will exit immediately because of 'set -e'.
-sudo nixos-rebuild test --flake "$FLAKE_URI"
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS] [HOSTS...]
 
-# Run the switch
-echo "--- Test successful. Applying changes with 'nixos-rebuild switch' ---"
-sudo nixos-rebuild switch --flake "$FLAKE_URI"
+Build and/or apply NixOS flake configurations locally or to remote hosts via SSH.
+With no host selection options, defaults to testing and applying the local host ($LOCAL_HOST).
 
-# Git operations
-echo "--- Rebuild successful. Committing changes to git ---"
-git add .
+Host Selection:
+  -b, --build HOSTS       Comma-separated host(s) to build (can be repeated)
+  -a, --apply HOSTS       Comma-separated host(s) to test & switch (can be repeated)
+      --all               Select all hosts defined in flake.nix (apply, or build with -B)
+      --all-build         Build all hosts defined in flake.nix (can combine with --apply)
+  -B, --build-only        Build selected hosts without applying (skips git commit/push)
+  -l, --list              List available hosts from flake.nix and exit
 
-# Gather info for commit message
-SYSTEM_PATH=$(readlink /nix/var/nix/profiles/system)
-# We use sudo for list-generations to ensure we can read all system generations if needed
-GENERATIONS=$(sudo nixos-rebuild list-generations)
-# Extract info from the first generation entry (second line after header)
-CURRENT_GEN_INFO=$(echo "$GENERATIONS" | head -n 2)
-GEN_NUM=$(echo "$CURRENT_GEN_INFO" | awk '{print $1}')
-GEN_DATE=$(echo "$CURRENT_GEN_INFO" | awk '{print $2 " " $3}')
+  Positional HOSTS act as --apply targets (or --build targets if -B/--build-only is set).
 
-# Create a temporary file for the commit message
-MSG_FILE=$(mktemp)
-cat <<EOF > "$MSG_FILE"
-nixos-rebuild: $HOST updated (Gen $GEN_NUM, $GEN_DATE)
+SSH & Build Options:
+  -u, --ssh-user USER     SSH username for remote hosts (default: root; use "" for ~/.ssh/config)
+  -H, --ssh-host MAP      Override SSH target for a host: HOST=ADDRESS (repeatable,
+                          e.g. -H lathander=198.51.100.10 or -H sune=stephanie@sune.local)
+  -r, --remote-build      Always build on each target host (--build-host <target>)
+      --local-build       Always build locally (disable auto-fallback for cross-arch hosts)
+      --build-host HOST   Offload builds to a specific host (e.g. --build-host mystra from sune)
+      --no-substitutes    Disable --use-substitutes when copying closures over SSH
+      --sudo              Use remote sudo (--sudo) when applying to remote hosts
+                          (enabled automatically when SSH user is not root)
+      --ask-sudo-password Prompt for remote sudo password (--ask-sudo-password)
+      --skip-test         Skip 'nixos-rebuild test' and run 'nixos-rebuild switch' directly
 
-Current Build:
+Git Options:
+      --no-commit         Skip git add, commit, and push after applying
+      --no-push           Commit changes locally, but skip 'git push'
 
-$CURRENT_GEN_INFO
+Other:
+  -n, --dry-run           Show execution plan and commands without running them
+  -h, --help              Show this help message and exit
+
+Examples:
+  $(basename "$0")                                # Test, switch, and commit local host ($LOCAL_HOST)
+  $(basename "$0") lathander istishia             # Apply to internet servers via SSH
+  $(basename "$0") -a mystra,sune,lathander       # Apply locally to $LOCAL_HOST and remotely to others
+  $(basename "$0") -b sune,akadi,waukeen          # Build selected hosts without applying
+  $(basename "$0") --all-build -a mystra,lathander # Verify all hosts build, then apply to two
+  $(basename "$0") --build-host mystra -a sune    # From sune, offload build to mystra
+  $(basename "$0") --all --build-only             # Build every host defined in flake.nix
+  $(basename "$0") -n -a lathander,waukeen        # Preview commands without making changes
 EOF
+}
 
-# Commit the changes
-git commit -F "$MSG_FILE"
-rm "$MSG_FILE"
-git push origin
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
 
-echo "--- Done! Configuration for '$HOST' has been tested, applied, and committed. ---"
+require_arg() {
+    local opt="$1"
+    local val="${2:-}"
+    if [[ -z "$val" && "$opt" != "-u" && "$opt" != "--ssh-user" ]]; then
+        die "Option '$opt' requires a value."
+    fi
+}
+
+split_csv_into() {
+    local input="$1"
+    local target_name="$2"
+    local -n target_ref="$target_name"
+    local IFS=','
+    local item
+    read -ra items <<< "$input"
+    for item in "${items[@]}"; do
+        # Trim whitespace
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        if [[ -n "$item" ]]; then
+            target_ref+=("$item")
+        fi
+    done
+}
+
+dedupe_array() {
+    local source_name="$1"
+    local dest_name="$2"
+    local -n src_ref="$source_name"
+    local -n dst_ref="$dest_name"
+    local -A seen=()
+    local item
+    dst_ref=()
+    if [[ ${#src_ref[@]} -gt 0 ]]; then
+        for item in "${src_ref[@]}"; do
+            if [[ -z "${seen[$item]:-}" ]]; then
+                seen["$item"]=1
+                dst_ref+=("$item")
+            fi
+        done
+    fi
+}
+
+join_by() {
+    local sep="$1"
+    shift
+    local first="${1:-}"
+    shift || true
+    printf '%s' "$first" "${@/#/$sep}"
+}
+
+parse_args() {
+    local build_mode_set=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -b|--build)
+                [[ $# -ge 2 ]] || die "Option '$1' requires a host list."
+                require_arg "$1" "$2"
+                split_csv_into "$2" RAW_BUILD_HOSTS
+                shift 2
+                ;;
+            --build=*)
+                require_arg "--build" "${1#*=}"
+                split_csv_into "${1#*=}" RAW_BUILD_HOSTS
+                shift
+                ;;
+            -a|--apply)
+                [[ $# -ge 2 ]] || die "Option '$1' requires a host list."
+                require_arg "$1" "$2"
+                split_csv_into "$2" RAW_APPLY_HOSTS
+                shift 2
+                ;;
+            --apply=*)
+                require_arg "--apply" "${1#*=}"
+                split_csv_into "${1#*=}" RAW_APPLY_HOSTS
+                shift
+                ;;
+            --all)
+                ALL_HOSTS="true"
+                shift
+                ;;
+            --all-build)
+                ALL_BUILD="true"
+                shift
+                ;;
+            -B|--build-only)
+                BUILD_ONLY="true"
+                shift
+                ;;
+            -l|--list)
+                LIST_HOSTS="true"
+                shift
+                ;;
+            -u|--ssh-user)
+                [[ $# -ge 2 ]] || die "Option '$1' requires an argument."
+                SSH_USER="$2"
+                shift 2
+                ;;
+            --ssh-user=*)
+                SSH_USER="${1#*=}"
+                shift
+                ;;
+            -H|--ssh-host)
+                [[ $# -ge 2 ]] || die "Option '$1' requires a HOST=ADDRESS mapping."
+                local mapping="$2"
+                [[ "$mapping" == *=* ]] || die "Invalid --ssh-host mapping '$mapping' (expected HOST=ADDRESS)."
+                local h="${mapping%%=*}"
+                local addr="${mapping#*=}"
+                [[ -n "$h" && -n "$addr" ]] || die "Invalid --ssh-host mapping '$mapping' (expected HOST=ADDRESS)."
+                SSH_HOST_OVERRIDES["$h"]="$addr"
+                shift 2
+                ;;
+            --ssh-host=*)
+                local mapping="${1#*=}"
+                [[ "$mapping" == *=* ]] || die "Invalid --ssh-host mapping '$mapping' (expected HOST=ADDRESS)."
+                local h="${mapping%%=*}"
+                local addr="${mapping#*=}"
+                [[ -n "$h" && -n "$addr" ]] || die "Invalid --ssh-host mapping '$mapping' (expected HOST=ADDRESS)."
+                SSH_HOST_OVERRIDES["$h"]="$addr"
+                shift
+                ;;
+            -r|--remote-build)
+                if [[ -n "$build_mode_set" && "$build_mode_set" != "remote" ]]; then
+                    die "Options --remote-build, --local-build, and --build-host cannot be used together."
+                fi
+                BUILD_MODE="remote"
+                build_mode_set="remote"
+                shift
+                ;;
+            --local-build)
+                if [[ -n "$build_mode_set" && "$build_mode_set" != "local" ]]; then
+                    die "Options --remote-build, --local-build, and --build-host cannot be used together."
+                fi
+                BUILD_MODE="local"
+                build_mode_set="local"
+                shift
+                ;;
+            --build-host)
+                [[ $# -ge 2 ]] || die "Option '$1' requires a host name."
+                require_arg "$1" "$2"
+                if [[ -n "$build_mode_set" && "$build_mode_set" != "custom" ]]; then
+                    die "Options --remote-build, --local-build, and --build-host cannot be used together."
+                fi
+                BUILD_MODE="custom"
+                BUILD_HOST_OVERRIDE="$2"
+                build_mode_set="custom"
+                shift 2
+                ;;
+            --build-host=*)
+                require_arg "--build-host" "${1#*=}"
+                if [[ -n "$build_mode_set" && "$build_mode_set" != "custom" ]]; then
+                    die "Options --remote-build, --local-build, and --build-host cannot be used together."
+                fi
+                BUILD_MODE="custom"
+                BUILD_HOST_OVERRIDE="${1#*=}"
+                build_mode_set="custom"
+                shift
+                ;;
+            --no-substitutes)
+                USE_SUBSTITUTES="false"
+                shift
+                ;;
+            --sudo)
+                USE_REMOTE_SUDO="true"
+                shift
+                ;;
+            --ask-sudo-password)
+                ASK_SUDO_PASSWORD="true"
+                USE_REMOTE_SUDO="true"
+                shift
+                ;;
+            --skip-test)
+                SKIP_TEST="true"
+                shift
+                ;;
+            --no-commit)
+                NO_COMMIT="true"
+                shift
+                ;;
+            --no-push)
+                NO_PUSH="true"
+                shift
+                ;;
+            -n|--dry-run)
+                DRY_RUN="true"
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                shift
+                while [[ $# -gt 0 ]]; do
+                    split_csv_into "$1" RAW_POSITIONAL_HOSTS
+                    shift
+                done
+                ;;
+            -*)
+                die "Unknown option: '$1' (use --help for usage)"
+                ;;
+            *)
+                split_csv_into "$1" RAW_POSITIONAL_HOSTS
+                shift
+                ;;
+        esac
+    done
+}
+
+discover_flake_hosts() {
+    local output line name sys
+    output="$(nix eval --raw .#nixosConfigurations --apply \
+        'cfgs: builtins.concatStringsSep "\n" (map (n: "${n} ${cfgs.${n}.pkgs.stdenv.hostPlatform.system}") (builtins.attrNames cfgs))')" \
+        || die "Failed to evaluate nixosConfigurations from flake.nix."
+
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        name="${line%% *}"
+        sys="${line#* }"
+        AVAILABLE_HOSTS+=("$name")
+        HOST_SYSTEMS["$name"]="$sys"
+    done <<< "$output"
+
+    if [[ ${#AVAILABLE_HOSTS[@]} -eq 0 ]]; then
+        die "No nixosConfigurations found in flake.nix."
+    fi
+}
+
+detect_local_system() {
+    local sys
+    if sys="$(nix eval --impure --raw --expr 'builtins.currentSystem' 2>/dev/null)"; then
+        printf '%s' "$sys"
+        return
+    fi
+    printf '%s-linux' "$(uname -m)"
+}
+
+validate_host() {
+    local host="$1"
+    if [[ -z "${HOST_SYSTEMS[$host]:-}" ]]; then
+        die "Host '$host' not found in flake.nix. Available hosts: $(join_by ', ' "${AVAILABLE_HOSTS[@]}")"
+    fi
+}
+
+resolve_ssh_target() {
+    local host="$1"
+    local addr="${SSH_HOST_OVERRIDES[$host]:-${DEFAULT_SSH_HOSTS[$host]:-$host}}"
+    if [[ "$addr" == *@* ]]; then
+        printf '%s' "$addr"
+    elif [[ -n "$SSH_USER" ]]; then
+        printf '%s@%s' "$SSH_USER" "$addr"
+    else
+        printf '%s' "$addr"
+    fi
+}
+
+needs_remote_sudo() {
+    local ssh_target="$1"
+    if [[ "$USE_REMOTE_SUDO" == "true" || "$ASK_SUDO_PASSWORD" == "true" ]]; then
+        return 0
+    fi
+    if [[ "$ssh_target" == *@* ]]; then
+        local user="${ssh_target%%@*}"
+        if [[ "$user" != "root" ]]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Resolves the remote SSH build host for a target, or prints empty string for local builds.
+resolve_build_host() {
+    local host="$1"
+    case "$BUILD_MODE" in
+        custom)
+            if [[ "$BUILD_HOST_OVERRIDE" == "$LOCAL_HOST" ]]; then
+                return 0
+            fi
+            resolve_ssh_target "$BUILD_HOST_OVERRIDE"
+            ;;
+        remote)
+            if [[ "$host" == "$LOCAL_HOST" ]]; then
+                return 0
+            fi
+            resolve_ssh_target "$host"
+            ;;
+        local)
+            return 0
+            ;;
+        auto)
+            if [[ "$host" != "$LOCAL_HOST" && "${HOST_SYSTEMS[$host]}" != "$LOCAL_SYSTEM" ]]; then
+                resolve_ssh_target "$host"
+            fi
+            ;;
+    esac
+}
+
+describe_host_target() {
+    local host="$1"
+    local mode="$2" # build | apply
+    local sys="${HOST_SYSTEMS[$host]}"
+    local build_ssh
+    build_ssh="$(resolve_build_host "$host")"
+
+    if [[ "$host" == "$LOCAL_HOST" ]]; then
+        if [[ -n "$build_ssh" ]]; then
+            printf '%s (%s, build on %s -> local)' "$host" "$sys" "$build_ssh"
+        else
+            printf '%s (%s, local)' "$host" "$sys"
+        fi
+        return
+    fi
+
+    local ssh_target
+    ssh_target="$(resolve_ssh_target "$host")"
+
+    if [[ "$mode" == "build" ]]; then
+        if [[ -n "$build_ssh" ]]; then
+            printf '%s (%s, remote build on %s)' "$host" "$sys" "$build_ssh"
+        else
+            printf '%s (%s, local build)' "$host" "$sys"
+        fi
+    else
+        if [[ -n "$build_ssh" ]]; then
+            printf '%s (%s, build on %s -> %s)' "$host" "$sys" "$build_ssh" "$ssh_target"
+        else
+            printf '%s (%s, local build -> %s)' "$host" "$sys" "$ssh_target"
+        fi
+    fi
+}
+
+run_cmd() {
+    if [[ "$DRY_RUN" == "true" ]]; then
+        printf '[dry-run]'
+        printf ' %q' "$@"
+        printf '\n'
+    else
+        "$@"
+    fi
+}
+
+build_host() {
+    local host="$1"
+    local flake_uri=".#${host}"
+    local -a cmd=(nixos-rebuild build --no-link --flake "$flake_uri")
+    local build_ssh
+    build_ssh="$(resolve_build_host "$host")"
+
+    if [[ -n "$build_ssh" ]]; then
+        echo "--- Building '$host' (${HOST_SYSTEMS[$host]}) remotely on $build_ssh ---"
+        if [[ "$BUILD_MODE" == "auto" && "${HOST_SYSTEMS[$host]}" != "$LOCAL_SYSTEM" ]]; then
+            echo "Note: '$host' targets ${HOST_SYSTEMS[$host]} (local is $LOCAL_SYSTEM); using remote build."
+        fi
+        cmd+=(--build-host "$build_ssh" --target-host "$build_ssh")
+        if [[ "$USE_SUBSTITUTES" == "true" ]]; then
+            cmd+=(--use-substitutes)
+        fi
+    else
+        echo "--- Building '$host' (${HOST_SYSTEMS[$host]}) locally ---"
+    fi
+
+    run_cmd "${cmd[@]}"
+}
+
+apply_host() {
+    local host="$1"
+    local flake_uri=".#${host}"
+    local -a base_cmd=()
+    local -a common_args=(--flake "$flake_uri")
+    local build_ssh
+    build_ssh="$(resolve_build_host "$host")"
+
+    if [[ "$host" == "$LOCAL_HOST" ]]; then
+        if [[ -n "$build_ssh" ]]; then
+            # Run nixos-rebuild as the current user so ~/.ssh keys work for --build-host,
+            # and elevate only local activation via --sudo.
+            base_cmd=(nixos-rebuild)
+            common_args+=(--build-host "$build_ssh" --sudo)
+            if [[ "$USE_SUBSTITUTES" == "true" ]]; then
+                common_args+=(--use-substitutes)
+            fi
+            echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) locally (build on $build_ssh) ---"
+        else
+            base_cmd=(sudo nixos-rebuild)
+            echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) locally ---"
+        fi
+    else
+        local ssh_target
+        ssh_target="$(resolve_ssh_target "$host")"
+        base_cmd=(nixos-rebuild)
+        common_args+=(--target-host "$ssh_target")
+
+        if [[ -n "$build_ssh" ]]; then
+            echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) via $ssh_target (build on $build_ssh) ---"
+            if [[ "$BUILD_MODE" == "auto" && "${HOST_SYSTEMS[$host]}" != "$LOCAL_SYSTEM" ]]; then
+                echo "Note: '$host' targets ${HOST_SYSTEMS[$host]} (local is $LOCAL_SYSTEM); using remote build."
+            fi
+            common_args+=(--build-host "$build_ssh")
+        else
+            echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) via $ssh_target (local build) ---"
+        fi
+
+        if [[ "$USE_SUBSTITUTES" == "true" ]]; then
+            common_args+=(--use-substitutes)
+        fi
+
+        if [[ "$ASK_SUDO_PASSWORD" == "true" ]]; then
+            common_args+=(--ask-sudo-password)
+        elif needs_remote_sudo "$ssh_target"; then
+            common_args+=(--sudo)
+        fi
+    fi
+
+    if [[ "$SKIP_TEST" != "true" ]]; then
+        echo "--- Testing configuration for '$host' ('nixos-rebuild test') ---"
+        run_cmd "${base_cmd[@]}" test "${common_args[@]}"
+    fi
+
+    echo "--- Switching configuration for '$host' ('nixos-rebuild switch') ---"
+    run_cmd "${base_cmd[@]}" switch "${common_args[@]}"
+}
+
+collect_generation_info() {
+    local host="$1"
+    local generations=""
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        GEN_SUMMARY["$host"]="dry-run"
+        GEN_DETAILS["$host"]="(dry-run)"
+        return
+    fi
+
+    if [[ "$host" == "$LOCAL_HOST" ]]; then
+        generations="$(nixos-rebuild list-generations 2>/dev/null || sudo nixos-rebuild list-generations 2>/dev/null || true)"
+    else
+        local ssh_target
+        ssh_target="$(resolve_ssh_target "$host")"
+        generations="$(ssh "$ssh_target" nixos-rebuild list-generations 2>/dev/null || true)"
+    fi
+
+    if [[ -z "$generations" ]]; then
+        GEN_SUMMARY["$host"]="unknown generation"
+        GEN_DETAILS["$host"]="(unable to query generations)"
+        return
+    fi
+
+    local header current_line gen_num gen_date
+    header="$(printf '%s\n' "$generations" | sed -n '1p')"
+    current_line="$(printf '%s\n' "$generations" | awk 'NR>1 && $NF=="True" {print; exit}')"
+    if [[ -z "$current_line" ]]; then
+        current_line="$(printf '%s\n' "$generations" | sed -n '2p')"
+    fi
+
+    gen_num="$(printf '%s\n' "$current_line" | awk '{print $1}')"
+    gen_date="$(printf '%s\n' "$current_line" | awk '{print $2 " " $3}')"
+
+    GEN_SUMMARY["$host"]="Gen ${gen_num}, ${gen_date}"
+    GEN_DETAILS["$host"]="${header}"$'\n'"${current_line}"
+}
+
+commit_and_push() {
+    local -a hosts=("$@")
+
+    if [[ "$NO_COMMIT" == "true" ]]; then
+        echo "--- Skipping git commit/push (--no-commit) ---"
+        return
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        echo "--- [dry-run] Would stage changes, commit for ($(join_by ', ' "${hosts[@]}")), and push ---"
+        return
+    fi
+
+    echo "--- Checking git status ---"
+    git add .
+
+    if git diff --cached --quiet; then
+        echo "--- No uncommitted git changes to commit; skipping commit/push. ---"
+        return
+    fi
+
+    local msg_file
+    msg_file="$(mktemp)"
+    trap 'rm -f "${msg_file:-}"' RETURN
+
+    if [[ ${#hosts[@]} -eq 1 ]]; then
+        local h="${hosts[0]}"
+        cat <<EOF > "$msg_file"
+nixos-rebuild: ${h} updated (${GEN_SUMMARY[$h]})
+
+Current Build (${h}):
+
+${GEN_DETAILS[$h]}
+EOF
+    else
+        {
+            echo "nixos-rebuild: updated $(join_by ', ' "${hosts[@]}")"
+            echo
+            echo "Current Builds:"
+            local h
+            for h in "${hosts[@]}"; do
+                echo
+                echo "[${h}] (${GEN_SUMMARY[$h]})"
+                echo "${GEN_DETAILS[$h]}"
+            done
+        } > "$msg_file"
+    fi
+
+    echo "--- Committing changes to git ---"
+    git commit -F "$msg_file"
+
+    if [[ "$NO_PUSH" == "true" ]]; then
+        echo "--- Skipping git push (--no-push) ---"
+    else
+        echo "--- Pushing changes to origin ---"
+        if ! git push origin; then
+            echo "Hint: 'origin' may have newer commits pushed from another host (e.g. mystra/sune)." >&2
+            echo "Run 'git pull --rebase && git push origin' to sync." >&2
+            exit 1
+        fi
+    fi
+}
+
+main() {
+    parse_args "$@"
+    discover_flake_hosts
+    LOCAL_SYSTEM="$(detect_local_system)"
+
+    if [[ "$LIST_HOSTS" == "true" ]]; then
+        echo "Available hosts in flake.nix:"
+        local h target_info
+        for h in "${AVAILABLE_HOSTS[@]}"; do
+            if [[ "$h" == "$LOCAL_HOST" ]]; then
+                target_info="(local)"
+            else
+                target_info="$(resolve_ssh_target "$h")"
+            fi
+            printf '  %-14s %-14s %s\n' "$h" "${HOST_SYSTEMS[$h]}" "$target_info"
+        done
+        exit 0
+    fi
+
+    # Expand --all and --all-build
+    if [[ "$ALL_BUILD" == "true" ]]; then
+        RAW_BUILD_HOSTS+=("${AVAILABLE_HOSTS[@]}")
+    fi
+
+    if [[ "$ALL_HOSTS" == "true" ]]; then
+        if [[ "$BUILD_ONLY" == "true" ]]; then
+            RAW_BUILD_HOSTS+=("${AVAILABLE_HOSTS[@]}")
+        else
+            RAW_APPLY_HOSTS+=("${AVAILABLE_HOSTS[@]}")
+        fi
+    fi
+
+    # Add positional hosts to apply (or build if --build-only)
+    if [[ ${#RAW_POSITIONAL_HOSTS[@]} -gt 0 ]]; then
+        if [[ "$BUILD_ONLY" == "true" ]]; then
+            RAW_BUILD_HOSTS+=("${RAW_POSITIONAL_HOSTS[@]}")
+        else
+            RAW_APPLY_HOSTS+=("${RAW_POSITIONAL_HOSTS[@]}")
+        fi
+    fi
+
+    # Default to local host if no hosts were specified at all
+    if [[ ${#RAW_BUILD_HOSTS[@]} -eq 0 && ${#RAW_APPLY_HOSTS[@]} -eq 0 ]]; then
+        if [[ "$BUILD_ONLY" == "true" ]]; then
+            RAW_BUILD_HOSTS+=("$LOCAL_HOST")
+        else
+            RAW_APPLY_HOSTS+=("$LOCAL_HOST")
+        fi
+    fi
+
+    # If --build-only is set, convert any --apply hosts to --build hosts
+    if [[ "$BUILD_ONLY" == "true" && ${#RAW_APPLY_HOSTS[@]} -gt 0 ]]; then
+        RAW_BUILD_HOSTS+=("${RAW_APPLY_HOSTS[@]}")
+        RAW_APPLY_HOSTS=()
+    fi
+
+    local -a BUILD_HOSTS=()
+    local -a APPLY_HOSTS=()
+    dedupe_array RAW_BUILD_HOSTS BUILD_HOSTS
+    dedupe_array RAW_APPLY_HOSTS APPLY_HOSTS
+
+    # Validate all requested hosts before starting any work
+    local h
+    if [[ ${#BUILD_HOSTS[@]} -gt 0 ]]; then
+        for h in "${BUILD_HOSTS[@]}"; do
+            validate_host "$h"
+        done
+    fi
+    if [[ ${#APPLY_HOSTS[@]} -gt 0 ]]; then
+        for h in "${APPLY_HOSTS[@]}"; do
+            validate_host "$h"
+        done
+    fi
+    for h in "${!SSH_HOST_OVERRIDES[@]}"; do
+        validate_host "$h"
+    done
+
+    # Print execution plan
+    echo "=== nix-apply Execution Plan ==="
+    echo "  Local host : $LOCAL_HOST ($LOCAL_SYSTEM)"
+    if [[ ${#BUILD_HOSTS[@]} -gt 0 ]]; then
+        local -a build_desc=()
+        for h in "${BUILD_HOSTS[@]}"; do
+            build_desc+=("$(describe_host_target "$h" build)")
+        done
+        echo "  Build      : $(join_by ', ' "${build_desc[@]}")"
+    fi
+    if [[ ${#APPLY_HOSTS[@]} -gt 0 ]]; then
+        local -a apply_desc=()
+        for h in "${APPLY_HOSTS[@]}"; do
+            apply_desc+=("$(describe_host_target "$h" apply)")
+        done
+        echo "  Apply      : $(join_by ', ' "${apply_desc[@]}")"
+    fi
+    echo "================================"
+
+    # Phase 1: Build requested hosts
+    if [[ ${#BUILD_HOSTS[@]} -gt 0 ]]; then
+        for h in "${BUILD_HOSTS[@]}"; do
+            build_host "$h"
+        done
+    fi
+
+    # Phase 2: Test & switch requested apply hosts
+    if [[ ${#APPLY_HOSTS[@]} -gt 0 ]]; then
+        for h in "${APPLY_HOSTS[@]}"; do
+            apply_host "$h"
+            collect_generation_info "$h"
+        done
+
+        commit_and_push "${APPLY_HOSTS[@]}"
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        echo "--- Dry run complete. No changes were made. ---"
+    elif [[ ${#APPLY_HOSTS[@]} -gt 0 ]]; then
+        echo "--- Done! Applied configuration for: $(join_by ', ' "${APPLY_HOSTS[@]}") ---"
+    else
+        echo "--- Done! Built configuration for: $(join_by ', ' "${BUILD_HOSTS[@]}") ---"
+    fi
+}
+
+main "$@"
