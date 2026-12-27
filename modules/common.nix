@@ -1,5 +1,11 @@
 { config, pkgs, lib, inputs, ... }:
 
+let
+  sshAuthorizedKeys = [
+    ''ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPmTkcqfVI29TNfSaLBs0sY37bF9GrXAuPN00C6zti/K stephanie@mystra''
+    ''ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDqfv884JKbj4mt4n6lmqqzCFiZ08oV2vfXfOUCtviU7 stephanie@sune''
+  ];
+in
 {
   imports = [
     inputs.nix-index-database.nixosModules.nix-index
@@ -92,9 +98,10 @@
           "wheel"
           "openrazer"
         ];
+        openssh.authorizedKeys.keys = sshAuthorizedKeys;
       };
 
-      users.users.root.openssh.authorizedKeys.keys = [''ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPmTkcqfVI29TNfSaLBs0sY37bF9GrXAuPN00C6zti/K stephanie@mystra'' ];
+      users.users.root.openssh.authorizedKeys.keys = sshAuthorizedKeys;
 
       # nix-command and enable - flakes would go here too
       nix.settings.experimental-features = [ "nix-command" "flakes" ];
