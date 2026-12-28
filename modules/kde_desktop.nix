@@ -19,6 +19,7 @@
 
     environment.systemPackages = with pkgs; [
       kdePackages.plasma-disks
+      konsave
     ];
 
     # Configure keymap in X11

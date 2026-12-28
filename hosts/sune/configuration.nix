@@ -27,5 +27,6 @@
     amd_desktop.enable = true;
     input_remapper_desktop.enable = true;
     pin_auth_desktop.enable = true;
+    wireguard_cli.enable = true;
   };
 }

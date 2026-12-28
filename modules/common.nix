@@ -21,6 +21,7 @@ in
     ./nvidia_desktop.nix
     ./amd_desktop.nix
     ./grocy_cli.nix
+    ./wireguard_cli.nix
     ./watercooling_desktop.nix
     ./input_remapper_desktop.nix
     ./opendeck_desktop.nix
