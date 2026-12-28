@@ -21,13 +21,13 @@
         };
       in
       with pkgs; [
-        jetbrains.webstorm
-        jetbrains.rust-rover
-        jetbrains.pycharm
-        jetbrains.idea
-        jetbrains.goland
-        jetbrains.dataspell
-        jetbrains.datagrip
+        webstorm
+        rust-rover
+        pycharm
+        intellij-idea
+        goland
+        dataspell
+        datagrip
         android-studio
         (import inputs.nixpkgs-unstable {
           system = pkgs.stdenv.hostPlatform.system;
