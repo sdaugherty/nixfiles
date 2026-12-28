@@ -8,6 +8,9 @@
 
   networking.hostName = "mystra";
 
+  # Emulate aarch64-linux via QEMU binfmt so mystra can build images/closures for waukeen.
+  boot.binfmt.emulatedSystems = [ "aarch64-linux" ];
+
   services.wifiman-desktop.enable = true;
 
   environment.systemPackages = [

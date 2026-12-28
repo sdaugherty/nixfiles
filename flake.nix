@@ -38,6 +38,19 @@
     packages.x86_64-linux.calibre = nixpkgs-unstable.legacyPackages.x86_64-linux.calibre.override {
       speechSupport = false;
     };
+    packages.aarch64-linux.waukeen-sd-image =
+      (nixpkgs.lib.nixosSystem {
+        specialArgs = { inherit inputs; };
+        modules = [
+          { nixpkgs.hostPlatform = "aarch64-linux"; }
+          "${nixpkgs}/nixos/modules/installer/sd-card/sd-image-aarch64.nix"
+          ./hosts/waukeen/configuration.nix
+          {
+            boot.supportedFilesystems.zfs = nixpkgs.lib.mkForce false;
+            sdImage.compressImage = true;
+          }
+        ];
+      }).config.system.build.sdImage;
     nixosConfigurations = {
       mystra = nixpkgs.lib.nixosSystem {
         specialArgs = { inherit inputs; };
