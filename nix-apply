@@ -28,6 +28,11 @@ declare -a RAW_APPLY_HOSTS=()
 declare -a RAW_POSITIONAL_HOSTS=()
 declare -a AVAILABLE_HOSTS=()
 declare -A HOST_SYSTEMS=()
+declare -A HOST_BUILD_SYSTEMS=()
+declare -A LOCAL_EXTRA_PLATFORMS=()
+declare -A LOCAL_BUILDER_SYSTEMS=()
+declare -A LOCAL_CAPABLE_SYSTEMS=()
+declare -A CROSS_BUILD_STATE=()
 declare -A DEFAULT_SSH_HOSTS=(
     [lathander]="lathander.craftersbloc.org"
     [istishia]="istishia.craftersbloc.org"
@@ -58,13 +63,18 @@ SSH & Build Options:
   -H, --ssh-host MAP      Override SSH target for a host: HOST=ADDRESS (repeatable,
                           e.g. -H lathander=198.51.100.10 or -H sune=stephanie@sune.local)
   -r, --remote-build      Always build on each target host (--build-host <target>)
-      --local-build       Always build locally (disable auto-fallback for cross-arch hosts)
+      --local-build       Always build locally (disable remote fallback for cross-arch hosts)
       --build-host HOST   Offload builds to a specific host (e.g. --build-host mystra from sune)
       --no-substitutes    Disable --use-substitutes when copying closures over SSH
       --sudo              Use remote sudo (--sudo) when applying to remote hosts
                           (enabled automatically when SSH user is not root)
       --ask-sudo-password Prompt for remote sudo password (--ask-sudo-password)
       --skip-test         Skip 'nixos-rebuild test' and run 'nixos-rebuild switch' directly
+
+  By default (auto mode), cross-architecture hosts are built locally when local
+  cross-build support is available (Nix extra-platforms with QEMU binfmt_misc,
+  native compatibility, or configured Nix builders), falling back to a remote
+  build on the target host if unavailable or if the local cross-build fails.
 
 Git Options:
       --no-commit         Skip git add, commit, and push after applying
@@ -302,17 +312,18 @@ parse_args() {
 }
 
 discover_flake_hosts() {
-    local output line name sys
+    local output line name host_sys build_sys
     output="$(nix eval --raw .#nixosConfigurations --apply \
-        'cfgs: builtins.concatStringsSep "\n" (map (n: "${n} ${cfgs.${n}.pkgs.stdenv.hostPlatform.system}") (builtins.attrNames cfgs))')" \
+        'cfgs: builtins.concatStringsSep "\n" (map (n: "${n} ${cfgs.${n}.pkgs.stdenv.hostPlatform.system} ${cfgs.${n}.pkgs.stdenv.buildPlatform.system}") (builtins.attrNames cfgs))')" \
         || die "Failed to evaluate nixosConfigurations from flake.nix."
 
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
-        name="${line%% *}"
-        sys="${line#* }"
+        read -r name host_sys build_sys <<< "$line" || true
+        [[ -n "${name:-}" && -n "${host_sys:-}" ]] || continue
         AVAILABLE_HOSTS+=("$name")
-        HOST_SYSTEMS["$name"]="$sys"
+        HOST_SYSTEMS["$name"]="$host_sys"
+        HOST_BUILD_SYSTEMS["$name"]="${build_sys:-$host_sys}"
     done <<< "$output"
 
     if [[ ${#AVAILABLE_HOSTS[@]} -eq 0 ]]; then
@@ -327,6 +338,206 @@ detect_local_system() {
         return
     fi
     printf '%s-linux' "$(uname -m)"
+}
+
+is_native_compat_system() {
+    local local_sys="$1"
+    local target_sys="$2"
+    case "${local_sys}:${target_sys}" in
+        x86_64-linux:i686-linux|aarch64-linux:armv7l-linux|aarch64-linux:armv6l-linux)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+binfmt_entry_active() {
+    local entry_path="$1"
+    [[ -r "$entry_path" ]] || return 1
+
+    local first_line="" interp="" flags="" line
+    local line_num=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line_num=$((line_num + 1))
+        if [[ $line_num -eq 1 ]]; then
+            first_line="$line"
+            [[ "$first_line" == "enabled" ]] || return 1
+        elif [[ "$line" == "interpreter "* ]]; then
+            interp="${line#interpreter }"
+        elif [[ "$line" == "flags: "* ]]; then
+            flags="${line#flags: }"
+        fi
+    done < "$entry_path"
+
+    [[ "$first_line" == "enabled" ]] || return 1
+    # If fix-binary (F) is set, the kernel keeps an open fd to the interpreter;
+    # otherwise verify the registered interpreter binary is executable.
+    if [[ -n "$interp" && "$flags" != *F* && ! -x "$interp" ]]; then
+        return 1
+    fi
+    return 0
+}
+
+has_active_binfmt() {
+    local target_sys="$1"
+    local status_file="/proc/sys/fs/binfmt_misc/status"
+    [[ -r "$status_file" ]] || return 1
+
+    local status=""
+    IFS= read -r status < "$status_file" || [[ -n "$status" ]] || return 1
+    [[ "$status" == "enabled" ]] || return 1
+
+    # NixOS boot.binfmt.emulatedSystems registers entries named by Nix system (e.g. aarch64-linux).
+    if binfmt_entry_active "/proc/sys/fs/binfmt_misc/${target_sys}"; then
+        return 0
+    fi
+
+    # Also check common upstream QEMU binfmt entry names (e.g. qemu-aarch64).
+    local arch="${target_sys%%-*}"
+    local -a candidates=("qemu-${arch}")
+    case "$arch" in
+        armv7l|armv6l) candidates+=("qemu-arm") ;;
+        i686)          candidates+=("qemu-i386") ;;
+    esac
+
+    local name
+    for name in "${candidates[@]}"; do
+        if binfmt_entry_active "/proc/sys/fs/binfmt_misc/${name}"; then
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+parse_nix_builders_spec() {
+    local spec="$1"
+    local entry line systems_field sys
+    local -a entries=()
+
+    # Nix builders can be separated by newlines or semicolons.
+    spec="${spec//;/$'\n'}"
+    while IFS= read -r entry || [[ -n "$entry" ]]; do
+        entry="${entry#"${entry%%[![:space:]]*}"}"
+        entry="${entry%"${entry##*[![:space:]]}"}"
+        if [[ -z "$entry" || "$entry" == \#* ]]; then
+            continue
+        fi
+
+        if [[ "$entry" == @* ]]; then
+            local file="${entry#@}"
+            if [[ -r "$file" ]]; then
+                while IFS= read -r line || [[ -n "$line" ]]; do
+                    line="${line#"${line%%[![:space:]]*}"}"
+                    line="${line%"${line##*[![:space:]]}"}"
+                    if [[ -z "$line" || "$line" == \#* ]]; then
+                        continue
+                    fi
+                    entries+=("$line")
+                done < "$file"
+            fi
+        else
+            entries+=("$entry")
+        fi
+    done <<< "$spec"
+
+    if [[ ${#entries[@]} -gt 0 ]]; then
+        for entry in "${entries[@]}"; do
+            # Builder line format: <uri> <comma-separated-systems> [ssh-key] [max-jobs] ...
+            read -r _ systems_field _ <<< "$entry" || true
+            if [[ -n "${systems_field:-}" && "$systems_field" != "-" ]]; then
+                local IFS=','
+                local -a sys_list=()
+                read -ra sys_list <<< "$systems_field"
+                for sys in "${sys_list[@]}"; do
+                    if [[ -n "$sys" ]]; then
+                        LOCAL_BUILDER_SYSTEMS["$sys"]=1
+                    fi
+                done
+            fi
+        done
+    fi
+}
+
+detect_local_cross_support() {
+    local extra_raw="" builders_raw="" p
+
+    if extra_raw="$(nix config show extra-platforms 2>/dev/null)"; then
+        :
+    elif extra_raw="$(nix show-config 2>/dev/null | awk -F'=' '/^extra-platforms[[:space:]]*=/{print $2}')"; then
+        :
+    elif [[ -r /etc/nix/nix.conf ]]; then
+        extra_raw="$(awk -F'=' '/^[[:space:]]*extra-platforms[[:space:]]*=/{print $2}' /etc/nix/nix.conf 2>/dev/null || true)"
+    fi
+
+    if [[ -n "$extra_raw" ]]; then
+        local -a extra_list=()
+        read -ra extra_list <<< "$extra_raw"
+        for p in "${extra_list[@]}"; do
+            if [[ -n "$p" && "$p" != "$LOCAL_SYSTEM" ]]; then
+                LOCAL_EXTRA_PLATFORMS["$p"]=1
+            fi
+        done
+    fi
+
+    if builders_raw="$(nix config show builders 2>/dev/null)"; then
+        :
+    elif builders_raw="$(nix show-config 2>/dev/null | awk -F'=' '/^builders[[:space:]]*=/{print $2}')"; then
+        :
+    elif [[ -r /etc/nix/nix.conf ]]; then
+        builders_raw="$(awk -F'=' '/^[[:space:]]*builders[[:space:]]*=/{print $2}' /etc/nix/nix.conf 2>/dev/null || true)"
+    fi
+
+    if [[ -n "$builders_raw" ]]; then
+        parse_nix_builders_spec "$builders_raw"
+    fi
+
+    local -A candidate_systems=()
+    if [[ ${#LOCAL_EXTRA_PLATFORMS[@]} -gt 0 ]]; then
+        for p in "${!LOCAL_EXTRA_PLATFORMS[@]}"; do
+            candidate_systems["$p"]=1
+        done
+    fi
+    if [[ ${#LOCAL_BUILDER_SYSTEMS[@]} -gt 0 ]]; then
+        for p in "${!LOCAL_BUILDER_SYSTEMS[@]}"; do
+            candidate_systems["$p"]=1
+        done
+    fi
+    local h
+    for h in "${AVAILABLE_HOSTS[@]}"; do
+        p="${HOST_BUILD_SYSTEMS[$h]}"
+        if [[ "$p" != "$LOCAL_SYSTEM" ]]; then
+            candidate_systems["$p"]=1
+        fi
+    done
+
+    if [[ ${#candidate_systems[@]} -gt 0 ]]; then
+        for p in "${!candidate_systems[@]}"; do
+            if [[ -n "${LOCAL_EXTRA_PLATFORMS[$p]:-}" ]]; then
+                if is_native_compat_system "$LOCAL_SYSTEM" "$p"; then
+                    LOCAL_CAPABLE_SYSTEMS["$p"]="native compat"
+                elif has_active_binfmt "$p"; then
+                    LOCAL_CAPABLE_SYSTEMS["$p"]="QEMU binfmt"
+                elif [[ ! -r /proc/sys/fs/binfmt_misc/status ]]; then
+                    LOCAL_CAPABLE_SYSTEMS["$p"]="extra-platforms"
+                fi
+            fi
+
+            if [[ -z "${LOCAL_CAPABLE_SYSTEMS[$p]:-}" && -n "${LOCAL_BUILDER_SYSTEMS[$p]:-}" ]]; then
+                LOCAL_CAPABLE_SYSTEMS["$p"]="Nix remote builder"
+            fi
+        done
+    fi
+}
+
+can_build_locally() {
+    local target_sys="$1"
+    [[ "$target_sys" == "$LOCAL_SYSTEM" || -n "${LOCAL_CAPABLE_SYSTEMS[$target_sys]:-}" ]]
+}
+
+is_cross_arch_host() {
+    local host="$1"
+    [[ "${HOST_SYSTEMS[$host]}" != "$LOCAL_SYSTEM" ]]
 }
 
 validate_host() {
@@ -382,7 +593,7 @@ resolve_build_host() {
             return 0
             ;;
         auto)
-            if [[ "$host" != "$LOCAL_HOST" && "${HOST_SYSTEMS[$host]}" != "$LOCAL_SYSTEM" ]]; then
+            if [[ "$host" != "$LOCAL_HOST" ]] && ! can_build_locally "${HOST_BUILD_SYSTEMS[$host]}"; then
                 resolve_ssh_target "$host"
             fi
             ;;
@@ -393,6 +604,7 @@ describe_host_target() {
     local host="$1"
     local mode="$2" # build | apply
     local sys="${HOST_SYSTEMS[$host]}"
+    local build_sys="${HOST_BUILD_SYSTEMS[$host]}"
     local build_ssh
     build_ssh="$(resolve_build_host "$host")"
 
@@ -408,15 +620,36 @@ describe_host_target() {
     local ssh_target
     ssh_target="$(resolve_ssh_target "$host")"
 
+    local cross_method=""
+    if [[ "$sys" != "$LOCAL_SYSTEM" ]]; then
+        if [[ "$build_sys" == "$LOCAL_SYSTEM" ]]; then
+            cross_method="cross-toolchain"
+        else
+            cross_method="${LOCAL_CAPABLE_SYSTEMS[$build_sys]:-forced local}"
+        fi
+    fi
+
     if [[ "$mode" == "build" ]]; then
         if [[ -n "$build_ssh" ]]; then
             printf '%s (%s, remote build on %s)' "$host" "$sys" "$build_ssh"
+        elif [[ -n "$cross_method" ]]; then
+            if [[ "$BUILD_MODE" == "auto" ]]; then
+                printf '%s (%s, local cross-build via %s, fallback: %s)' "$host" "$sys" "$cross_method" "$ssh_target"
+            else
+                printf '%s (%s, local cross-build via %s)' "$host" "$sys" "$cross_method"
+            fi
         else
             printf '%s (%s, local build)' "$host" "$sys"
         fi
     else
         if [[ -n "$build_ssh" ]]; then
             printf '%s (%s, build on %s -> %s)' "$host" "$sys" "$build_ssh" "$ssh_target"
+        elif [[ -n "$cross_method" ]]; then
+            if [[ "$BUILD_MODE" == "auto" ]]; then
+                printf '%s (%s, local cross-build via %s -> %s, remote fallback)' "$host" "$sys" "$cross_method" "$ssh_target"
+            else
+                printf '%s (%s, local cross-build via %s -> %s)' "$host" "$sys" "$cross_method" "$ssh_target"
+            fi
         else
             printf '%s (%s, local build -> %s)' "$host" "$sys" "$ssh_target"
         fi
@@ -442,12 +675,42 @@ build_host() {
 
     if [[ -n "$build_ssh" ]]; then
         echo "--- Building '$host' (${HOST_SYSTEMS[$host]}) remotely on $build_ssh ---"
-        if [[ "$BUILD_MODE" == "auto" && "${HOST_SYSTEMS[$host]}" != "$LOCAL_SYSTEM" ]]; then
-            echo "Note: '$host' targets ${HOST_SYSTEMS[$host]} (local is $LOCAL_SYSTEM); using remote build."
+        if [[ "$BUILD_MODE" == "auto" ]] && is_cross_arch_host "$host"; then
+            echo "Note: '$host' targets ${HOST_SYSTEMS[$host]} (local is $LOCAL_SYSTEM, no local cross-build support); using remote build."
         fi
         cmd+=(--build-host "$build_ssh" --target-host "$build_ssh")
         if [[ "$USE_SUBSTITUTES" == "true" ]]; then
             cmd+=(--use-substitutes)
+        fi
+        run_cmd "${cmd[@]}"
+        return
+    fi
+
+    if is_cross_arch_host "$host"; then
+        local build_sys="${HOST_BUILD_SYSTEMS[$host]}"
+        local method="forced local"
+        if [[ "$build_sys" == "$LOCAL_SYSTEM" ]]; then
+            method="cross-toolchain"
+        elif [[ -n "${LOCAL_CAPABLE_SYSTEMS[$build_sys]:-}" ]]; then
+            method="${LOCAL_CAPABLE_SYSTEMS[$build_sys]}"
+        fi
+
+        echo "--- Building '$host' (${HOST_SYSTEMS[$host]}) locally via cross-build ($method) ---"
+        if [[ "$BUILD_MODE" == "auto" && "$host" != "$LOCAL_HOST" ]]; then
+            if run_cmd "${cmd[@]}"; then
+                CROSS_BUILD_STATE["$host"]="local"
+                return
+            fi
+            local fallback_ssh
+            fallback_ssh="$(resolve_ssh_target "$host")"
+            echo "Warning: local cross-build for '$host' (${HOST_SYSTEMS[$host]}) failed; falling back to remote build on $fallback_ssh." >&2
+            CROSS_BUILD_STATE["$host"]="remote"
+            local -a remote_cmd=(nixos-rebuild build --no-link --flake "$flake_uri" --build-host "$fallback_ssh" --target-host "$fallback_ssh")
+            if [[ "$USE_SUBSTITUTES" == "true" ]]; then
+                remote_cmd+=(--use-substitutes)
+            fi
+            run_cmd "${remote_cmd[@]}"
+            return
         fi
     else
         echo "--- Building '$host' (${HOST_SYSTEMS[$host]}) locally ---"
@@ -484,12 +747,42 @@ apply_host() {
         base_cmd=(nixos-rebuild)
         common_args+=(--target-host "$ssh_target")
 
+        # If Phase 1 already fell back to remote build for this cross-arch host, reuse it.
+        if [[ -z "$build_ssh" && "${CROSS_BUILD_STATE[$host]:-}" == "remote" ]]; then
+            build_ssh="$ssh_target"
+        fi
+
         if [[ -n "$build_ssh" ]]; then
             echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) via $ssh_target (build on $build_ssh) ---"
-            if [[ "$BUILD_MODE" == "auto" && "${HOST_SYSTEMS[$host]}" != "$LOCAL_SYSTEM" ]]; then
-                echo "Note: '$host' targets ${HOST_SYSTEMS[$host]} (local is $LOCAL_SYSTEM); using remote build."
+            if [[ "$BUILD_MODE" == "auto" ]] && is_cross_arch_host "$host" && [[ "${CROSS_BUILD_STATE[$host]:-}" != "remote" ]]; then
+                echo "Note: '$host' targets ${HOST_SYSTEMS[$host]} (local is $LOCAL_SYSTEM, no local cross-build support); using remote build."
             fi
             common_args+=(--build-host "$build_ssh")
+        elif is_cross_arch_host "$host" && [[ "$BUILD_MODE" == "auto" ]]; then
+            local build_sys="${HOST_BUILD_SYSTEMS[$host]}"
+            local method="local"
+            if [[ "$build_sys" == "$LOCAL_SYSTEM" ]]; then
+                method="cross-toolchain"
+            elif [[ -n "${LOCAL_CAPABLE_SYSTEMS[$build_sys]:-}" ]]; then
+                method="${LOCAL_CAPABLE_SYSTEMS[$build_sys]}"
+            fi
+
+            if [[ "${CROSS_BUILD_STATE[$host]:-}" == "local" ]]; then
+                echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) via $ssh_target (using local cross-build) ---"
+            else
+                echo "--- Attempting local cross-build for '$host' (${HOST_SYSTEMS[$host]}) ($method) before applying via $ssh_target ---"
+                if run_cmd nixos-rebuild build --no-link --flake "$flake_uri"; then
+                    CROSS_BUILD_STATE["$host"]="local"
+                    echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) via $ssh_target (local cross-build) ---"
+                else
+                    echo "Warning: local cross-build for '$host' (${HOST_SYSTEMS[$host]}) failed; falling back to remote build on $ssh_target." >&2
+                    CROSS_BUILD_STATE["$host"]="remote"
+                    common_args+=(--build-host "$ssh_target")
+                    echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) via $ssh_target (build on $ssh_target) ---"
+                fi
+            fi
+        elif is_cross_arch_host "$host"; then
+            echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) via $ssh_target (local cross-build) ---"
         else
             echo "--- Applying '$host' (${HOST_SYSTEMS[$host]}) via $ssh_target (local build) ---"
         fi
@@ -619,6 +912,7 @@ main() {
     parse_args "$@"
     discover_flake_hosts
     LOCAL_SYSTEM="$(detect_local_system)"
+    detect_local_cross_support
 
     if [[ "$LIST_HOSTS" == "true" ]]; then
         echo "Available hosts in flake.nix:"
@@ -631,6 +925,15 @@ main() {
             fi
             printf '  %-14s %-14s %s\n' "$h" "${HOST_SYSTEMS[$h]}" "$target_info"
         done
+        if [[ ${#LOCAL_CAPABLE_SYSTEMS[@]} -gt 0 ]]; then
+            local -a cap_list=()
+            local cap_sys
+            for cap_sys in "${!LOCAL_CAPABLE_SYSTEMS[@]}"; do
+                cap_list+=("${cap_sys} (${LOCAL_CAPABLE_SYSTEMS[$cap_sys]})")
+            done
+            mapfile -t cap_list < <(printf '%s\n' "${cap_list[@]}" | sort)
+            echo "Local cross-build support on $LOCAL_HOST ($LOCAL_SYSTEM): $(join_by ', ' "${cap_list[@]}")"
+        fi
         exit 0
     fi
 
@@ -694,7 +997,17 @@ main() {
 
     # Print execution plan
     echo "=== nix-apply Execution Plan ==="
-    echo "  Local host : $LOCAL_HOST ($LOCAL_SYSTEM)"
+    local local_desc="$LOCAL_HOST ($LOCAL_SYSTEM)"
+    if [[ ${#LOCAL_CAPABLE_SYSTEMS[@]} -gt 0 ]]; then
+        local -a cap_list=()
+        local cap_sys
+        for cap_sys in "${!LOCAL_CAPABLE_SYSTEMS[@]}"; do
+            cap_list+=("${cap_sys} [${LOCAL_CAPABLE_SYSTEMS[$cap_sys]}]")
+        done
+        mapfile -t cap_list < <(printf '%s\n' "${cap_list[@]}" | sort)
+        local_desc="$LOCAL_HOST ($LOCAL_SYSTEM; cross-build: $(join_by ', ' "${cap_list[@]}"))"
+    fi
+    echo "  Local host : $local_desc"
     if [[ ${#BUILD_HOSTS[@]} -gt 0 ]]; then
         local -a build_desc=()
         for h in "${BUILD_HOSTS[@]}"; do

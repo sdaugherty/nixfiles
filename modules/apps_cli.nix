@@ -26,8 +26,7 @@
       rdap
       unzip
       tree
-      
-
+      file
     ];
   };
 }
