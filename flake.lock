@@ -34,11 +34,11 @@
         "nixpkgs": "nixpkgs_4"
       },
       "locked": {
-        "lastModified": 1798506747,
-        "narHash": "sha256-gRM751FuyMX9Jz8jPS5jmfxHnAaqj1IkvzY8ghSV2iY=",
+        "lastModified": 1798592873,
+        "narHash": "sha256-Cc6IxdlZgiURUobW3Dbl5phHq2XClz5BynvlNY3TXAw=",
         "owner": "aaddrick",
         "repo": "claude-desktop-debian",
-        "rev": "c29b4b71a802ba7c72996cc982b8f106d37ed395",
+        "rev": "699b659af75b628d00fd26604f997c757f384d79",
         "type": "github"
       },
       "original": {
@@ -205,11 +205,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798379587,
-        "narHash": "sha256-j0uGuRRORJIchOcBw1/06AR+0T2idoqSL1+RKg534Ok=",
+        "lastModified": 1798557078,
+        "narHash": "sha256-XPuF1O8pJPhSQf6oWBFROy2AvwzpNk4UUcANKglFFGI=",
         "owner": "nix-community",
         "repo": "home-manager",
-        "rev": "c122f642a321c80f75ddc9d0748c347c5c77b03c",
+        "rev": "aa0a6b14241f00d344e1a56a9992a61be71b335a",
         "type": "github"
       },
       "original": {
@@ -327,11 +327,11 @@
     },
     "nixpkgs-master": {
       "locked": {
-        "lastModified": 1798554739,
-        "narHash": "sha256-yw8O+X2M2+qUfo5Yy/31S/KVDTLwc68p760Hj7YgY/o=",
+        "lastModified": 1798595416,
+        "narHash": "sha256-W4FOf2ChkkN/suSs6mfMOR/K4drBjXlo8hO5vFJA05k=",
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "31b8000bf598754cc6933a4637efa34e720e7bd6",
+        "rev": "d0599bcc085e8d82e0e760c2bcbf9bb46bc5dda5",
         "type": "github"
       },
       "original": {
