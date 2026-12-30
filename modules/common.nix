@@ -46,8 +46,11 @@ in
       boot.loader.efi.canTouchEfiVariables = lib.mkDefault true;
 
       # Kernel pinned independently via nixpkgs-kernel flake input — update that input to change the kernel.
+      # Temporarily pinned to linuxPackages_7_3 (7.3.x) instead of linuxPackages_latest (7.4.0) to avoid an
+      # amdgpu DCN 4.0.1 phantom-plane NULL pointer dereference in dml21_program_dc_pipe (drm/amd #6307/#6327).
+      # Switch back to linuxPackages_latest once 7.4.1+ with the fix is available.
       boot.kernelPackages =
-        (inputs.nixpkgs-kernel.legacyPackages.${pkgs.stdenv.hostPlatform.system}.linuxPackages_latest).extend (
+        (inputs.nixpkgs-kernel.legacyPackages.${pkgs.stdenv.hostPlatform.system}.linuxPackages_7_3).extend (
           final: prev: {
             # openrazer 3.12.3's kernel driver calls strncpy(), which Linux 7.2
             # removed outright (not just the header — the symbol is gone).
