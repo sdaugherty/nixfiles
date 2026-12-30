@@ -79,14 +79,11 @@
     '';
   };
 
-  # Key-only SSH access for both root and stephanie.
+  # Key-only SSH access for both root and stephanie (authorized keys inherited from modules/common.nix).
   services.openssh.settings = {
     PermitRootLogin = "prohibit-password";
     PasswordAuthentication = false;
   };
-  users.users.stephanie.openssh.authorizedKeys.keys = [
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPmTkcqfVI29TNfSaLBs0sY37bF9GrXAuPN00C6zti/K stephanie@mystra"
-  ];
 
   myConfig.modules = {
     common_cli.enable = true;
