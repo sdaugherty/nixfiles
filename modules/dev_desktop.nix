@@ -19,6 +19,10 @@
           system = pkgs.stdenv.hostPlatform.system;
           config.allowUnfree = true;
         };
+        nixpkgsUnstable = import inputs.nixpkgs-unstable {
+          system = pkgs.stdenv.hostPlatform.system;
+          config.allowUnfree = true;
+        };
       in
       with pkgs; [
         webstorm
@@ -29,13 +33,12 @@
         dataspell
         datagrip
         android-studio
-        (import inputs.nixpkgs-unstable {
-          system = pkgs.stdenv.hostPlatform.system;
-          config.allowUnfree = true;
-        }).vscode.fhs
+        nixpkgsUnstable.vscode.fhs
         claude-desktop-fhs
         nixpkgsMaster.antigravity-hub
         nixpkgsMaster.antigravity-ide-fhs
+        (pkgs.callPackage ../pkgs/strata-desktop.nix { })
+        nixpkgsUnstable.strata-cli
         nerd-fonts.hack
         nerd-fonts.jetbrains-mono
         nerd-fonts.fira-mono
