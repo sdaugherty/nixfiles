@@ -23,6 +23,8 @@
       nix-direnv
       starship
       upsun
+      opentofu
+      openbao
       (import inputs.nixpkgs-master {
         system = pkgs.stdenv.hostPlatform.system;
         config.allowUnfree = true;
