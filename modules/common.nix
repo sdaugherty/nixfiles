@@ -134,10 +134,11 @@ in
 
         nixpkgs.overlays = [
           (_: prev: {
-           openldap = prev.openldap.overrideAttrs {
-             doCheck = !prev.stdenv.hostPlatform.isi686;
-             };
-           })
+            openldap = prev.openldap.overrideAttrs {
+              doCheck = !prev.stdenv.hostPlatform.isi686;
+            };
+          })
+          (import ../pkgs/libquotient/overlay.nix)
         ];
 
       # debugging symbols
@@ -145,7 +146,6 @@ in
 
       # security override for package vulerabilities
       nixpkgs.config.permittedInsecurePackages = [
-        "olm-3.2.16"
         "electron-39.8.10"
         "deezer-enhanced-1.5.1"
       ];
