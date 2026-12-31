@@ -154,6 +154,7 @@
       # affinity-v3
       openrazer-daemon
       polychromatic
+      scrcpy
       (pkgs.wrapOBS {
         plugins = with pkgs.obs-studio-plugins; [
           wlrobs
