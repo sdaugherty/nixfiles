@@ -77,38 +77,8 @@
 
     environment.systemPackages =
       let
-        discordBase = pkgs.callPackage "${inputs.nixpkgs-unstable}/pkgs/by-name/di/discord/package.nix" {
-          useFHSEnv = true;
-        };
-        discordUnwrapped = discordBase.passthru.unwrappedDiscord.overrideAttrs (oldAttrs: {
-          postInstall = (oldAttrs.postInstall or "") + ''
-            # Replace bundled libvulkan.so.1 with system vulkan-loader so Discord's
-            # VA-API/Vulkan video encoder and Chromium GPU process use the host driver stack
-            ln -sf ${pkgs.vulkan-loader}/lib/libvulkan.so.1 $out/opt/Discord/libvulkan.so.1
-
-            # Ensure libva always finds host VA-API drivers (/run/opengl-driver/lib/dri)
-            sed -i '/--suffix VK_ADD_DRIVER_FILES/a \    --suffix LIBVA_DRIVERS_PATH : "${pkgs.addDriverRunpath.driverLink}/lib/dri" \\' \
-              $out/opt/Discord/Discord
-
-            # Disable ImageQualitySink self-decode VMAF/PSNR loop on outgoing streams,
-            # which spins up extra hardware decoders and crashes the renderer thread on Linux
-            substituteInPlace $out/opt/Discord/modules/discord_voice/index.js \
-              --replace-fail "features.declareSupported('image_quality_measurement');" "// features.declareSupported('image_quality_measurement');"
-          '';
-          passthru = oldAttrs.passthru // {
-            targetPkgs =
-              pkgs':
-              (oldAttrs.passthru.targetPkgs pkgs')
-              ++ (with pkgs'; [
-                vulkan-loader
-                libxshmfence
-                libvdpau
-                openh264
-              ]);
-          };
-        });
-        discordCustom = discordBase.override {
-          unwrappedDiscord = discordUnwrapped;
+        discordPhoenix = pkgs.callPackage "${inputs.nixpkgs-unstable}/pkgs/by-name/di/discord-phoenix/package.nix" {
+          channel = "stable";
         };
       in
       with pkgs; [
@@ -130,7 +100,7 @@
       inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.libreoffice-qt
       kdePackages.calligra # Words, Sheets, Stage, Karbon
       obsidian
-      discordCustom
+      discordPhoenix
       typora
       vlc
       kdePackages.kdenlive
