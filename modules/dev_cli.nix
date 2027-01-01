@@ -29,12 +29,17 @@
         system = pkgs.stdenv.hostPlatform.system;
         config.allowUnfree = true;
       }).antigravity-cli
-      (python3.withPackages (
-        python-pkgs: with python-pkgs; [
-          pandas
-          requests
-        ]
-      ))
+      # Workaround for broken python3.14-3.14.11-doc Sphinx build (NixOS/nixpkgs#607224).
+      # Drop once upstream fixes python3.doc in nixos-26.11.
+      (builtins.removeAttrs
+        (python3.withPackages (
+          python-pkgs: with python-pkgs; [
+            pandas
+            requests
+          ]
+        ))
+        [ "doc" ]
+      )
     ];
   };
 }
