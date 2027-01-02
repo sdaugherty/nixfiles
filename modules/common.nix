@@ -30,9 +30,12 @@ in
     ./pin_auth_desktop.nix
   ];
 
-  options.myConfig.modules = {
-    common_cli.enable = lib.mkEnableOption "Common CLI services and applications";
-    common_desktop.enable = lib.mkEnableOption "Common desktop services and applications";
+  options.myConfig = {
+    modules = {
+      common_cli.enable = lib.mkEnableOption "Common CLI services and applications";
+      common_desktop.enable = lib.mkEnableOption "Common desktop services and applications";
+    };
+    amdgpuPhantomPlaneFix.enable = lib.mkEnableOption "Build Linux 7.4 (linuxPackages_latest) with the upstream amdgpu phantom-plane fix (drm/amd #6307/#6327)";
   };
 
 
@@ -48,11 +51,16 @@ in
       boot.loader.efi.canTouchEfiVariables = lib.mkDefault true;
 
       # Kernel pinned independently via nixpkgs-kernel flake input — update that input to change the kernel.
-      # Temporarily pinned to linuxPackages_7_3 (7.3.x) instead of linuxPackages_latest (7.4.0) to avoid an
-      # amdgpu DCN 4.0.1 phantom-plane NULL pointer dereference in dml21_program_dc_pipe (drm/amd #6307/#6327).
-      # Switch back to linuxPackages_latest once 7.4.1+ with the fix is available.
+      # Hosts enabling myConfig.amdgpuPhantomPlaneFix build Linux 7.4 (linuxPackages_latest) with the
+      # upstream one-line fix for the DCN 4.0.1 phantom-plane NULL dereference in dml21_program_dc_pipe
+      # (drm/amd #6307/#6327). Other hosts stay on binary-cached linuxPackages_7_3 until 7.4.1+ lands.
       boot.kernelPackages =
-        (inputs.nixpkgs-kernel.legacyPackages.${pkgs.stdenv.hostPlatform.system}.linuxPackages_7_3).extend (
+        (
+          if config.myConfig.amdgpuPhantomPlaneFix.enable then
+            inputs.nixpkgs-kernel.legacyPackages.${pkgs.stdenv.hostPlatform.system}.linuxPackages_latest
+          else
+            inputs.nixpkgs-kernel.legacyPackages.${pkgs.stdenv.hostPlatform.system}.linuxPackages_7_3
+        ).extend (
           final: prev: {
             # openrazer 3.12.3's kernel driver calls strncpy(), which Linux 7.2
             # removed outright (not just the header — the symbol is gone).
@@ -70,6 +78,13 @@ in
             });
           }
         );
+
+      boot.kernelPatches = lib.mkIf config.myConfig.amdgpuPhantomPlaneFix.enable [
+        {
+          name = "amdgpu-remove-phantom-streams-without-plane";
+          patch = ../patches/amdgpu-remove-phantom-streams-without-plane.patch;
+        }
+      ];
 
       # Enable networking
       networking.networkmanager.enable = true;
